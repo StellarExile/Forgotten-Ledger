@@ -1,0 +1,509 @@
+// Fortune from the Many
+// Foundry module version
+// Requires socketlib and Midi-QOL
+
+const FORTUNE_MODULE_ID = "fortune-from-the-many";
+const FORTUNE_DIALOG_FUNCTION = "fortuneFromTheManyPrompt";
+
+Hooks.once("socketlib.ready", () => {
+    if (!game.modules.get("socketlib")?.active) {
+        console.error("Fortune from the Many | socketlib is not active.");
+        return;
+    }
+
+    globalThis.fortuneSocket = socketlib.registerModule(FORTUNE_MODULE_ID);
+
+    globalThis.fortuneSocket.register(FORTUNE_DIALOG_FUNCTION, async data => {
+        return await showFortuneDialog(data);
+    });
+
+    console.log("Fortune from the Many | socketlib registered.");
+});
+
+Hooks.once("ready", () => {
+    if (!game.modules.get("midi-qol")?.active) {
+        ui.notifications.warn("Fortune from the Many requires Midi-QOL to automate attacks and saves.");
+        return;
+    }
+
+    if (!game.user.isGM) {
+        console.log("Fortune from the Many | Player prompt listener active.");
+        return;
+    }
+
+    setupFortuneHooks();
+
+    ui.notifications.info("Fortune from the Many loaded: GM workflow hooks active, player prompts enabled.");
+});
+
+// -----------------------------------------------------
+// Dialog helpers
+// -----------------------------------------------------
+
+function normalizeDialogResult(result) {
+    if (!result) return "no";
+
+    if (typeof result === "string") {
+        return result;
+    }
+
+    if (typeof result === "object") {
+        return result.action ?? result.id ?? result.name ?? "no";
+    }
+
+    return "no";
+}
+
+async function showFortuneDialog(data) {
+    const DialogV2 = foundry?.applications?.api?.DialogV2;
+
+    if (DialogV2?.wait) {
+        const result = await DialogV2.wait({
+            window: {
+                title: data.title ?? "Fortune from the Many"
+            },
+            content: data.content,
+            buttons: [
+                {
+                    action: "use",
+                    label: data.useLabel ?? "Use Fortune",
+                    default: true
+                },
+                {
+                    action: "no",
+                    label: "Don't Use"
+                }
+            ],
+            rejectClose: false
+        });
+
+        return normalizeDialogResult(result);
+    }
+
+    return await new Promise(resolve => {
+        let resolved = false;
+
+        const finish = value => {
+            if (resolved) return;
+            resolved = true;
+            resolve(value);
+        };
+
+        new Dialog({
+            title: data.title ?? "Fortune from the Many",
+            content: data.content,
+            buttons: {
+                use: {
+                    label: data.useLabel ?? "Use Fortune",
+                    callback: () => finish("use")
+                },
+                no: {
+                    label: "Don't Use",
+                    callback: () => finish("no")
+                }
+            },
+            default: "use",
+            close: () => finish("no")
+        }).render(true);
+    });
+}
+
+// -----------------------------------------------------
+// Helper functions
+// -----------------------------------------------------
+
+function getTokenObject(tokenLike) {
+    return tokenLike?.object ?? tokenLike;
+}
+
+function getTokenName(tokenLike) {
+    const token = getTokenObject(tokenLike);
+    return token?.name ?? token?.document?.name ?? token?.actor?.name ?? "Unknown Token";
+}
+
+function getSpeakerForToken(tokenLike) {
+    const token = getTokenObject(tokenLike);
+    return ChatMessage.getSpeaker({ token });
+}
+
+function findFortuneFeature(actor) {
+    if (!actor) return null;
+
+    return actor.items.find(i => {
+        const name = i.name?.trim()?.toLowerCase();
+        return name === "fortune from the many";
+    });
+}
+
+function getUsesRemaining(item) {
+    const uses = item?.system?.uses;
+    if (!uses) return 0;
+
+    if (typeof uses.value === "number") {
+        return uses.value;
+    }
+
+    const max = Number(uses.max ?? 0);
+    const spent = Number(uses.spent ?? 0);
+
+    if (!Number.isNaN(max) && !Number.isNaN(spent) && max > 0) {
+        return Math.max(0, max - spent);
+    }
+
+    return 0;
+}
+
+async function consumeUse(item) {
+    const uses = item?.system?.uses;
+    if (!uses) return false;
+
+    if (typeof uses.value === "number") {
+        if (uses.value <= 0) return false;
+
+        await item.update({
+            "system.uses.value": uses.value - 1
+        });
+
+        return true;
+    }
+
+    const max = Number(uses.max ?? 0);
+    const spent = Number(uses.spent ?? 0);
+
+    if (max > 0 && spent < max) {
+        await item.update({
+            "system.uses.spent": spent + 1
+        });
+
+        return true;
+    }
+
+    return false;
+}
+
+function getDistanceBetweenTokens(tokenA, tokenB) {
+    tokenA = getTokenObject(tokenA);
+    tokenB = getTokenObject(tokenB);
+
+    if (!tokenA || !tokenB) return Infinity;
+
+    if (globalThis.MidiQOL?.getDistance) {
+        try {
+            return MidiQOL.getDistance(tokenA, tokenB, false);
+        } catch (err) {
+            console.warn("Fortune from the Many | MidiQOL.getDistance failed:", err);
+        }
+    }
+
+    if (canvas.grid?.measurePath && tokenA.center && tokenB.center) {
+        try {
+            const result = canvas.grid.measurePath([tokenA.center, tokenB.center]);
+            return result?.distance ?? Infinity;
+        } catch (err) {
+            console.warn("Fortune from the Many | measurePath failed:", err);
+        }
+    }
+
+    if (tokenA.center && tokenB.center) {
+        const dx = tokenA.center.x - tokenB.center.x;
+        const dy = tokenA.center.y - tokenB.center.y;
+        const pixels = Math.hypot(dx, dy);
+        const gridSize = canvas.grid.size || 100;
+        const distancePerSquare = canvas.scene.grid.distance || 5;
+        return pixels / gridSize * distancePerSquare;
+    }
+
+    return Infinity;
+}
+
+function getAlliesWithin30(tokenLike) {
+    const token = getTokenObject(tokenLike);
+
+    if (!token) return [];
+
+    return canvas.tokens.placeables.filter(t => {
+        if (!t?.actor) return false;
+        if (t.id === token.id) return false;
+        if (t.document.disposition !== token.document.disposition) return false;
+
+        const distance = getDistanceBetweenTokens(token, t);
+        return distance <= 30;
+    });
+}
+
+function getFirstTargetAC(workflow) {
+    const target = workflow.targets?.first?.() ?? Array.from(workflow.targets ?? [])[0];
+    const targetToken = getTokenObject(target);
+    return Number(targetToken?.actor?.system?.attributes?.ac?.value ?? 0);
+}
+
+function getOwningPlayer(actor) {
+    if (!actor) return null;
+
+    const activeOwners = game.users.filter(u => {
+        if (!u.active) return false;
+        if (u.isGM) return false;
+        return actor.testUserPermission(u, "OWNER");
+    });
+
+    return activeOwners[0] ?? null;
+}
+
+async function askOwnerToUseFortune(actor, data) {
+    const owner = getOwningPlayer(actor);
+
+    if (owner && globalThis.fortuneSocket) {
+        try {
+            const result = await globalThis.fortuneSocket.executeAsUser(
+                FORTUNE_DIALOG_FUNCTION,
+                owner.id,
+                data
+            );
+
+            return normalizeDialogResult(result);
+        } catch (err) {
+            console.error("Fortune from the Many | Failed to prompt owning player:", err);
+            ui.notifications.warn(`Could not prompt ${owner.name}; showing Fortune prompt to GM instead.`);
+        }
+    }
+
+    return await showFortuneDialog(data);
+}
+
+async function evaluateRollSafely(formula) {
+    const roll = new Roll(formula);
+
+    try {
+        return await roll.evaluate({ async: true });
+    } catch (err) {
+        return await roll.evaluate();
+    }
+}
+
+function addTokenToSetLike(setLike, token) {
+    if (!setLike || !token) return;
+
+    if (typeof setLike.add === "function") {
+        setLike.add(token);
+    }
+}
+
+function deleteTokenFromSetLike(setLike, tokenLike) {
+    if (!setLike || !tokenLike) return;
+
+    if (typeof setLike.delete === "function") {
+        setLike.delete(tokenLike);
+    }
+}
+
+function clearSetLike(setLike) {
+    if (!setLike) return;
+
+    if (typeof setLike.clear === "function") {
+        setLike.clear();
+    }
+}
+
+// -----------------------------------------------------
+// GM Midi-QOL workflow hooks
+// -----------------------------------------------------
+
+function setupFortuneHooks() {
+    if (globalThis.fortuneHookAttack) {
+        Hooks.off("midi-qol.preCheckHits", globalThis.fortuneHookAttack);
+        globalThis.fortuneHookAttack = null;
+    }
+
+    if (globalThis.fortuneHookSave) {
+        Hooks.off("midi-qol.preSavesComplete", globalThis.fortuneHookSave);
+        globalThis.fortuneHookSave = null;
+    }
+
+    globalThis.fortuneProcessed = globalThis.fortuneProcessed ?? new Set();
+    globalThis.fortuneProcessed.clear();
+
+    globalThis.fortuneHookAttack = Hooks.on("midi-qol.preCheckHits", async workflow => {
+        if (!game.user.isGM) return;
+        if (!workflow?.attackRoll) return;
+
+        const token = getTokenObject(workflow.token);
+        if (!token?.actor) return;
+
+        const actor = token.actor;
+        const feature = findFortuneFeature(actor);
+        if (!feature) return;
+
+        const usesRemaining = getUsesRemaining(feature);
+        if (usesRemaining <= 0) return;
+
+        const originalTotal = Number(workflow.attackTotal ?? workflow.attackRoll?.total ?? 0);
+        if (!originalTotal) return;
+
+        const ac = getFirstTargetAC(workflow);
+        if (!ac) return;
+
+        if (originalTotal >= ac) return;
+
+        const allies = getAlliesWithin30(token);
+        const bonus = Math.min(allies.length, 3);
+        if (bonus <= 0) return;
+
+        const newTotal = originalTotal + bonus;
+        const tokenName = getTokenName(token);
+
+        const result = await askOwnerToUseFortune(actor, {
+            title: "Fortune from the Many",
+            useLabel: `Use Fortune (+${bonus})`,
+            content: `
+                <p><strong>${tokenName} missed an attack!</strong></p>
+                <p>Original: <strong>${originalTotal}</strong> vs AC <strong>${ac}</strong></p>
+                <p>Allies within 30 ft: <strong>${allies.length}</strong> | Bonus: <strong>+${bonus}</strong></p>
+                <p>New Total: <strong>${newTotal}</strong> ${newTotal >= ac ? "✓ HITS!" : "✗ Still Misses"}</p>
+                <p>Uses Remaining: <strong>${usesRemaining}</strong></p>
+            `
+        });
+
+        if (result !== "use") return;
+
+        const consumed = await consumeUse(feature);
+        if (!consumed) {
+            ui.notifications.warn(`${actor.name} has no uses of Fortune from the Many remaining.`);
+            return;
+        }
+
+        let newRoll;
+        const d20Result = Number(workflow.attackRoll?.dice?.[0]?.total ?? 0);
+
+        if (d20Result) {
+            const originalMods = originalTotal - d20Result;
+            newRoll = await evaluateRollSafely(`${d20Result} + ${originalMods} + ${bonus}`);
+        } else {
+            newRoll = await evaluateRollSafely(`${originalTotal} + ${bonus}`);
+        }
+
+        if (typeof workflow.setAttackRoll === "function") {
+            await workflow.setAttackRoll(newRoll);
+        } else {
+            workflow.attackRoll = newRoll;
+        }
+
+        workflow.attackTotal = newTotal;
+
+        if (newTotal >= ac) {
+            clearSetLike(workflow.hitTargets);
+
+            for (const target of workflow.targets ?? []) {
+                addTokenToSetLike(workflow.hitTargets, target);
+            }
+        }
+
+        await ChatMessage.create({
+            speaker: getSpeakerForToken(token),
+            content: `
+                <p><strong>${tokenName}</strong> uses <em>Fortune from the Many</em>!</p>
+                <p>Attack bonus: <strong>+${bonus}</strong> → Total: <strong>${newTotal}</strong>${newTotal >= ac ? " <strong>(Hit!)</strong>" : ""}</p>
+            `
+        });
+    });
+
+    globalThis.fortuneHookSave = Hooks.on("midi-qol.preSavesComplete", async workflow => {
+        if (!game.user.isGM) return;
+        if (!workflow?.failedSaves || workflow.failedSaves.size === 0) return;
+
+        const dc = Number(workflow.saveDC ?? 0);
+        if (!dc) return;
+
+        const failedTokens = Array.from(workflow.failedSaves);
+
+        for (const tokenLike of failedTokens) {
+            const token = getTokenObject(tokenLike);
+            if (!token?.actor) continue;
+
+            const workflowId = `${workflow.item?.uuid ?? "unknown-item"}-${workflow.itemCardId ?? "unknown-card"}-${token.id}`;
+            if (globalThis.fortuneProcessed.has(workflowId)) continue;
+
+            const actor = token.actor;
+            const feature = findFortuneFeature(actor);
+            if (!feature) continue;
+
+            const usesRemaining = getUsesRemaining(feature);
+            if (usesRemaining <= 0) continue;
+
+            const allies = getAlliesWithin30(token);
+            const bonus = Math.min(allies.length, 3);
+            if (bonus <= 0) continue;
+
+            let displayData = null;
+
+            if (Array.isArray(workflow.saveDisplayData)) {
+                displayData = workflow.saveDisplayData.find(d => {
+                    const target = getTokenObject(d.target);
+                    return target?.id === token.id || d.target?.id === token.id;
+                });
+            }
+
+            let saveTotal = Number(displayData?.rollTotal ?? displayData?.total ?? 0);
+
+            if (!saveTotal && workflow.saveResults) {
+                const resultData = Array.from(workflow.saveResults).find(r => {
+                    const resultToken = getTokenObject(r.token ?? r.target);
+                    return resultToken?.id === token.id;
+                });
+
+                saveTotal = Number(resultData?.rollTotal ?? resultData?.total ?? 0);
+            }
+
+            if (!saveTotal) {
+                console.warn("Fortune from the Many | Could not determine save total for", token);
+                continue;
+            }
+
+            if (saveTotal >= dc) continue;
+
+            const newTotal = saveTotal + bonus;
+            const willPass = newTotal >= dc;
+            const tokenName = getTokenName(token);
+
+            const result = await askOwnerToUseFortune(actor, {
+                title: "Fortune from the Many",
+                useLabel: `Use Fortune (+${bonus})`,
+                content: `
+                    <p><strong>${tokenName} failed a save!</strong></p>
+                    <p>Original: <strong>${saveTotal}</strong> vs DC <strong>${dc}</strong></p>
+                    <p>Allies within 30 ft: <strong>${allies.length}</strong> | Bonus: <strong>+${bonus}</strong></p>
+                    <p>New Total: <strong>${newTotal}</strong> ${willPass ? "✓ SUCCEEDS!" : "✗ Still Fails"}</p>
+                    <p>Uses Remaining: <strong>${usesRemaining}</strong></p>
+                `
+            });
+
+            globalThis.fortuneProcessed.add(workflowId);
+            setTimeout(() => globalThis.fortuneProcessed.delete(workflowId), 10000);
+
+            if (result !== "use") continue;
+
+            const consumed = await consumeUse(feature);
+            if (!consumed) {
+                ui.notifications.warn(`${actor.name} has no uses of Fortune from the Many remaining.`);
+                continue;
+            }
+
+            if (willPass) {
+                deleteTokenFromSetLike(workflow.failedSaves, tokenLike);
+                deleteTokenFromSetLike(workflow.failedSaves, token);
+
+                addTokenToSetLike(workflow.saves, tokenLike);
+                addTokenToSetLike(workflow.saves, token);
+            }
+
+            await ChatMessage.create({
+                speaker: getSpeakerForToken(token),
+                content: `
+                    <p><strong>${tokenName}</strong> uses <em>Fortune from the Many</em>!</p>
+                    <p>Save bonus: <strong>+${bonus}</strong> → Total: <strong>${newTotal}</strong>${willPass ? " <strong>(Success!)</strong>" : ""}</p>
+                `
+            });
+
+            break;
+        }
+    });
+}
