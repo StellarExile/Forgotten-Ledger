@@ -1,0 +1,20 @@
+{
+  "id": "forgotten-ledger",
+  "title": "Forgotten Ledger",
+  "description": "A custom Foundry VTT module.",
+  "version": "1.0.0",
+  "compatibility": {
+    "minimum": "12",
+    "verified": "13"
+  },
+  "authors": [
+    {
+      "name": "StellarExile"
+    }
+  ],
+  "scripts": [
+    "forgotten-ledger.js"
+  ],
+  "manifest": "https://raw.githubusercontent.com/StellarExile/Forgotten-Ledger/main/module.json",
+  "download": "https://github.com/StellarExile/Forgotten-Ledger/releases/latest/download/forgotten-ledger.zip"
+}
